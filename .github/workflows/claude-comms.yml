@@ -32,7 +32,7 @@ jobs:
       contents: read              # needed only so the checkout works; this token cannot push
       issues: write               # post the reply on the issue
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false   # first step only; the action itself still writes a token into .git/config, so reads of .git are denied below
       # Pinned to the official release commit (tag v1.0.292, Anthropic repo, 2026-12-01), not the movable @v1 tag.
