@@ -42,12 +42,21 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           include_comments_by_actor: TRUCKSRUS1997   # public repo: ignore other people's comments on the issue
           # The action adds its own tool list (read tools, git wrappers, reply tool); our flags are merged with it.
-          # Denies win, so the denylist below removes every built-in tool. The only tool left is the action's
-          # reply tool, mcp__github_comment__update_claude_comment (it can edit only the action's own comment).
-          # The GitHub token is a second, independent limit: contents read, issues write.
+          # Two layers keep Claude to one capability: replying by updating its own GitHub tracking comment.
+          # 1) Built-in allowlist: --tools EndConversation limits Claude's built-in tools to EndConversation, which the
+          #    CLI always keeps and which only ends the session. --tools does not affect MCP tools, so the
+          #    reply tool mcp__github_comment__update_claude_comment (it can edit only the action's own comment) stays.
+          #    (Do not use --tools "": the action's argument parser turns an empty value into a bare flag.)
+          # 2) Denylist: --disallowedTools removes every built-in tool we know of by name, including the scheduling,
+          #    messaging, remote-trigger, notification, worktree, workflow, design-sync and ToolSearch tools reported in
+          #    the first live test, plus reads of .git, /proc and credential paths. Denies win over the action's allow list.
+          # Not yet verified on a live runner: that denying ToolSearch still lets the reply tool load (the docs say MCP
+          # tools then load upfront) and that --tools removes the built-ins. Retest and read the run log after any change.
+          # The GitHub token is a separate, independent limit: contents read, issues write.
           claude_args: >-
             --setting-sources user
             --strict-mcp-config
+            --tools EndConversation
             --permission-mode default
             --max-turns 6
-            --disallowedTools "Read,Grep,Glob,LS,NotebookRead,Bash,BashOutput,KillShell,Edit,MultiEdit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Skill,SlashCommand,TodoWrite,mcp__github_ci,mcp__github_file_ops,mcp__github_inline_comment,Read(./.git/**),Read(//proc/**),Read(~/.claude/**),Read(~/.ssh/**),Read(~/.config/**)"
+            --disallowedTools "Read,Grep,Glob,LS,NotebookRead,Bash,BashOutput,KillShell,Edit,MultiEdit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Skill,SlashCommand,TodoWrite,mcp__github_ci,mcp__github_file_ops,mcp__github_inline_comment,ToolSearch,ListAgents,SendMessage,ReportFindings,ScheduleWakeup,Workflow,CronCreate,CronDelete,CronList,DesignSync,EnterWorktree,ExitWorktree,PushNotification,RemoteTrigger,Read(./.git/**),Read(//proc/**),Read(~/.claude/**),Read(~/.ssh/**),Read(~/.config/**)"
