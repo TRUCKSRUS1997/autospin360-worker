@@ -1,0 +1,51 @@
+name: Claude issue replies (read-only)
+
+# Lets the repository owner talk to Claude from a GitHub issue.
+# Write "@claude ..." in a NEW comment on an ISSUE and Claude replies there.
+# First test: Claude sees only the issue text and comments the action hands it, and can only
+# update its own reply comment. It cannot read repository files, edit files, run commands,
+# push, open pull requests, merge or deploy.
+on:
+  issue_comment:
+    types: [created]
+
+# Nothing is granted by default; the job below asks for the minimum.
+permissions: {}
+
+concurrency:
+  group: claude-comms-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  claude:
+    name: Claude reply (read-only)
+    if: >-
+      github.repository == 'TRUCKSRUS1997/autospin360-worker' &&
+      github.event.issue.pull_request == null &&
+      github.event.comment.user.login == 'TRUCKSRUS1997' &&
+      github.event.comment.user.type == 'User' &&
+      contains(github.event.comment.body, '@claude')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: claude-comms     # holds CLAUDE_CODE_OAUTH_TOKEN; limited to the main branch; no approval pause
+    permissions:
+      contents: read              # needed only so the checkout works; this token cannot push
+      issues: write               # post the reply on the issue
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # first step only; the action itself still writes a token into .git/config, so reads of .git are denied below
+      # Pinned to the official release commit (tag v1.0.292, Anthropic repo, 2026-12-01), not the movable @v1 tag.
+      - uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          include_comments_by_actor: TRUCKSRUS1997   # public repo: ignore other people's comments on the issue
+          # The action adds its own tool list (read tools, git wrappers, reply tool); our flags are merged with it.
+          # Denies win, so the denylist below removes every built-in tool. The only tool left is the action's
+          # reply tool, mcp__github_comment__update_claude_comment (it can edit only the action's own comment).
+          # The GitHub token is a second, independent limit: contents read, issues write.
+          claude_args: >-
+            --permission-mode default
+            --max-turns 6
+            --disallowedTools "Read,Grep,Glob,LS,NotebookRead,Bash,BashOutput,KillShell,Edit,MultiEdit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Skill,SlashCommand,TodoWrite,mcp__github_ci,mcp__github_file_ops,mcp__github_inline_comment,Read(./.git/**),Read(//proc/**),Read(~/.claude/**),Read(~/.ssh/**),Read(~/.config/**)"
