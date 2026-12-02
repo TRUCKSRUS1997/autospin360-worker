@@ -46,6 +46,8 @@ jobs:
           # reply tool, mcp__github_comment__update_claude_comment (it can edit only the action's own comment).
           # The GitHub token is a second, independent limit: contents read, issues write.
           claude_args: >-
+            --setting-sources user
+            --strict-mcp-config
             --permission-mode default
             --max-turns 6
             --disallowedTools "Read,Grep,Glob,LS,NotebookRead,Bash,BashOutput,KillShell,Edit,MultiEdit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Skill,SlashCommand,TodoWrite,mcp__github_ci,mcp__github_file_ops,mcp__github_inline_comment,Read(./.git/**),Read(//proc/**),Read(~/.claude/**),Read(~/.ssh/**),Read(~/.config/**)"
