@@ -1,0 +1,127 @@
+name: AI loop (Claude and Gemini, capped at 3 turns)
+
+# After Claude answers the owner in the channel issue, Gemini reviews, Claude answers, Gemini summarises, and the loop
+# stops and waits for the owner. The cap is structural: there are exactly three turn jobs and nothing re-triggers them.
+#
+# OFF by default. It does nothing until the owner sets two repository variables:
+#   AI_LOOP_ISSUE   = number of the channel issue (must have been opened by the owner)
+#   AI_LOOP_ENABLED = true            (set it to anything else, or delete it, to stop the loop at once)
+#
+# Starting it: the owner writes "@claude <goal>" in a new comment on the channel issue. claude-comms.yml answers as it
+# does today. When that run finishes, this workflow starts, but only if the channel issue is in the expected state.
+#
+# What it can never do: read repository files, change files, open or merge pull requests, run commands, deploy, touch
+# Cloudflare, or read any secret other than its own AI key. Neither AI has tools; a plain-shell job posts their text.
+on:
+  workflow_run:
+    workflows: ["Claude issue replies (read-only)"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ai-loop
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Is the channel ready for a loop?
+    if: >-
+      vars.AI_LOOP_ENABLED == 'true' &&
+      github.repository == 'TRUCKSRUS1997/autospin360-worker' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'issue_comment' &&
+      github.event.workflow_run.actor.login == 'TRUCKSRUS1997'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: read
+      actions: read               # only to check that no Claude reply is still running
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+      issue: ${{ steps.check.outputs.issue }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ vars.AI_LOOP_ISSUE }}
+        run: |
+          set -euo pipefail
+          echo "go=false" >> "$GITHUB_OUTPUT"
+          case "$ISSUE" in ''|*[!0-9]*) echo "AI_LOOP_ISSUE is not a number; nothing to do."; exit 0;; esac
+
+          issue_json=$(gh api "repos/$REPO/issues/$ISSUE")
+          [ "$(jq -r '.user.login' <<<"$issue_json")" = "TRUCKSRUS1997" ] || { echo "Channel issue not opened by the owner; stop."; exit 0; }
+          [ "$(jq -r 'has("pull_request")' <<<"$issue_json")" = "false" ] || { echo "Channel is a PR; stop."; exit 0; }
+          [ "$(jq -r '.state' <<<"$issue_json")" = "open" ] || { echo "Channel issue is closed; stop."; exit 0; }
+
+          # Wait-free safety check: if any Claude reply run is still queued or running, this trigger came from another
+          # issue, or the channel reply is not final yet. Do nothing; the real completion will start the loop.
+          busy=0
+          for st in queued in_progress; do
+            n=$(gh api "repos/$REPO/actions/workflows/claude-comms.yml/runs?status=$st&per_page=1" --jq '.total_count')
+            busy=$((busy + n))
+          done
+          [ "$busy" -eq 0 ] || { echo "A Claude reply is still running; stop."; exit 0; }
+
+          gh api --paginate "repos/$REPO/issues/$ISSUE/comments?per_page=100" | jq -s 'add // []' > comments.json
+
+          # State rule: the newest owner comment must ask for Claude, be followed by at least one bot comment, and no
+          # loop comment may exist after it yet. That makes the loop run once per owner message.
+          ok=$(jq -r '
+            ([ .[] | select(.user.login == "TRUCKSRUS1997") ] | last) as $h
+            | if $h == null then "false"
+              elif ($h.body | contains("@claude") | not) then "false"
+              else
+                [ .[] | select(.created_at > $h.created_at and .user.login == "github-actions[bot]") ] as $after
+                | if ($after | length) == 0 then "false"
+                  elif ([ $after[] | select(.body | contains("<!-- ai-loop:")) ] | length) > 0 then "false"
+                  else "true" end
+              end
+          ' comments.json)
+          echo "ready=$ok"
+          if [ "$ok" = "true" ]; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "issue=$ISSUE" >> "$GITHUB_OUTPUT"
+          fi
+
+  turn1:
+    name: Turn 1, Gemini reviews
+    needs: guard
+    if: needs.guard.outputs.go == 'true'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/ai-turn.yml
+    with:
+      speaker: gemini
+      round: "1"
+      final: "false"
+      issue: ${{ needs.guard.outputs.issue }}
+
+  turn2:
+    name: Turn 2, Claude answers
+    needs: [guard, turn1]
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/ai-turn.yml
+    with:
+      speaker: claude
+      round: "2"
+      final: "false"
+      issue: ${{ needs.guard.outputs.issue }}
+
+  turn3:
+    name: Turn 3, Gemini summarises and hands back
+    needs: [guard, turn2]
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/ai-turn.yml
+    with:
+      speaker: gemini
+      round: "3"
+      final: "true"
+      issue: ${{ needs.guard.outputs.issue }}
