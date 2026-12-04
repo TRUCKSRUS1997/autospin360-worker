@@ -133,6 +133,19 @@ def run(base=None):
         ok("phone: 30 frames fit the memory budget (<= 1600 px, >= 1280)", 1280 <= cap[2] <= 1600, str(cap))
         ok("phone: very long spin never goes below the 1280 px floor", cap[3] == 1280, str(cap))
         ok("phone: 30 frames decoded stay under 200 MB (4:3)", 30 * 3 * cap[2] ** 2 <= 200e6, str(cap))
+        # frame thinning: very long spins on phones show every other frame
+        th = pg.evaluate("[VehicleViewer.thin(Array.from({length: 60}, (_, i) => i)).length, VehicleViewer.thin(Array.from({length: 40}, (_, i) => i)).length, VehicleViewer.thin(Array.from({length: 30}, (_, i) => i)).length]")
+        ok("phone: a 60-frame spin is thinned to 30", th[0] == 30, str(th))
+        ok("phone: 40 and 30 frame spins are not thinned", th[1] == 40 and th[2] == 30, str(th))
+        # the scaled-down flag drives the sharp-zoom fetch: a big photo capped small says so, an uncapped one does not
+        dec = pg.evaluate("""async () => {
+          const c = document.createElement('canvas'); c.width = 3000; c.height = 2000;
+          const g = c.getContext('2d'); g.fillStyle = '#356'; g.fillRect(0, 0, 3000, 2000); g.fillStyle = '#fc0'; g.fillRect(100, 100, 800, 500);
+          const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.9)); const u = URL.createObjectURL(blob);
+          const a = await VehicleViewer.decodeFrame(u, false, 1000), b = await VehicleViewer.decodeFrame(u, false, 5000);
+          const out = { small: [a.img.width, a.capped], full: [b.img.width, b.capped] }; a.img.close(); b.img.close(); return out; }""")
+        ok("decode: a photo bigger than the cap is scaled down and flagged", dec["small"][0] <= 1000 and dec["small"][1] is True, str(dec))
+        ok("decode: a photo under the cap keeps full size and is not flagged", dec["full"][0] == 3000 and dec["full"][1] is False, str(dec))
         ctx.close()
 
         for path in PAGES:
