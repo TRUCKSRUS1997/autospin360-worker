@@ -125,6 +125,14 @@ def run(base=None):
         pg.goto(car_url, wait_until="networkidle")
         pg.wait_for_timeout(2000)
         report["phone_image_requests"] = len(sizes)
+        # decoded-frame memory budget: short spins stay sharp, long spins on phones shrink, never below the floor
+        cap = pg.evaluate("[1, 20, 30, 60].map(n => VehicleViewer.maxDimFor(n))")
+        report["phone_max_edge_for_1_20_30_60_frames"] = cap
+        ok("phone: short spin keeps full size cap", cap[0] == 2200, str(cap))
+        ok("phone: 20 frames stay sharp (>= 1700 px)", cap[1] >= 1700, str(cap))
+        ok("phone: 30 frames fit the memory budget (<= 1600 px, >= 1280)", 1280 <= cap[2] <= 1600, str(cap))
+        ok("phone: very long spin never goes below the 1280 px floor", cap[3] == 1280, str(cap))
+        ok("phone: 30 frames decoded stay under 200 MB (4:3)", 30 * 3 * cap[2] ** 2 <= 200e6, str(cap))
         ctx.close()
 
         for path in PAGES:

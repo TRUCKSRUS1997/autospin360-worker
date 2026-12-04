@@ -17,6 +17,13 @@ const FETCH_MS = 25000;        // give up on one frame after this long (then ret
 const COARSE = matchMedia('(pointer: coarse)').matches;
 const LOWMEM = (navigator.deviceMemory && navigator.deviceMemory <= 4) || false;
 const MAXDIM = (COARSE || LOWMEM) ? 2200 : 3600;   // longest edge kept in memory; bigger photos are scaled down once on decode
+/* Decoded-frame memory budget. A decoded frame costs about width x height x 4 bytes, so a long spin at a fixed size can
+   exhaust a phone (30 frames at 2200px is roughly 430 MB; 40 frames, 580 MB). The size cap now shrinks as the frame
+   count grows so the whole set stays inside a budget. Short spins keep full sharpness; long spins on phones get a
+   smaller (never below MINDIM) frame. Assumes ~4:3 frames: bytes per frame = 3 x longEdge^2. */
+const MEM_BUDGET = (COARSE || LOWMEM) ? 200e6 : 900e6;
+const MINDIM = 1280;
+const maxDimFor = n => clamp(Math.floor(Math.sqrt(MEM_BUDGET / (3 * Math.max(1, n)))), MINDIM, MAXDIM);
 const SLOWNET = (() => { const c = navigator.connection; return !!(c && (c.saveData || /(^|-)2g$|3g/.test(c.effectiveType || ''))); })();
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -47,15 +54,16 @@ function fetchBlob(src, first) {
   if (BLOBS.size > 80) BLOBS.delete(BLOBS.keys().next().value);        // bounded: never holds more than ~80 frames of memory
   return p;
 }
-async function decodeFrame(src, first) {
+async function decodeFrame(src, first, cap) {
+  cap = cap || MAXDIM;
   try {
     const blob = await fetchBlob(src, first);
     if (typeof createImageBitmap === 'function') {
       try {
         let bmp = await createImageBitmap(blob);
         const long = Math.max(bmp.width, bmp.height);
-        if (long > MAXDIM) {       // keep memory in check on phones: 40 frames of 4000px would not fit
-          const k = MAXDIM / long;
+        if (long > cap) {          // keep memory in check on phones: 40 frames of 4000px would not fit
+          const k = cap / long;
           try { const small = await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * k), resizeHeight: Math.round(bmp.height * k), resizeQuality: 'high' }); bmp.close(); bmp = small; } catch (e) { /* keep full size */ }
         }
         return { img: bmp, bmp: true };
@@ -73,18 +81,18 @@ async function decodeFrame(src, first) {
     return { img: im, bmp: false };
   }
 }
-async function decodeRetry(src, first) { try { return await decodeFrame(src, first); } catch (e) { await sleep(600); return await decodeFrame(src, first); } }
+async function decodeRetry(src, first, cap) { try { return await decodeFrame(src, first, cap); } catch (e) { await sleep(600); return await decodeFrame(src, first, cap); } }
 
 /* Load a set: frame 0 first (so something paints at once), then the rest in a small pool.
    Spread order (0, N/2, N/4, ...) so a drag before the end still has a close neighbour. */
 async function decodeSet(urls, onEach, isDead) {
-  const N = urls.length, order = [], seen = new Set([0]);
+  const N = urls.length, order = [], seen = new Set([0]), cap = maxDimFor(N);
   order.push(0);
   let st = 1; while (st * 2 < N) st *= 2;
   for (; st >= 1; st = Math.floor(st / 2)) for (let i = 0; i < N; i += st) if (!seen.has(i)) { seen.add(i); order.push(i); }
   const take = async i => {
     let res = null;
-    try { res = await decodeRetry(urls[i], i === 0); } catch (e) { res = null; }
+    try { res = await decodeRetry(urls[i], i === 0, cap); } catch (e) { res = null; }
     if (isDead()) { if (res && res.bmp) res.img.close(); return; }
     onEach(i, res);
   };
@@ -631,5 +639,5 @@ function mount(root, vehicle) {
   return api;
 }
 
-global.VehicleViewer = { mount, fetchBlob };
+global.VehicleViewer = { mount, fetchBlob, maxDimFor };
 })(window);
