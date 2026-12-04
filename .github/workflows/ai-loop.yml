@@ -56,6 +56,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ISSUE: ${{ vars.AI_LOOP_ISSUE }}
+          TRIGGER_RUN: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
           echo "go=false" >> "$GITHUB_OUTPUT"
@@ -68,12 +69,21 @@ jobs:
 
           # Wait-free safety check: if any Claude reply run is still queued or running, this trigger came from another
           # issue, or the channel reply is not final yet. Do nothing; the real completion will start the loop.
-          busy=0
-          for st in queued in_progress; do
-            n=$(gh api "repos/$REPO/actions/workflows/claude-comms.yml/runs?status=$st&per_page=1" --jq '.total_count')
-            busy=$((busy + n))
-          done
-          [ "$busy" -eq 0 ] || { echo "A Claude reply is still running; stop."; exit 0; }
+          case "$TRIGGER_RUN" in ''|*[!0-9]*) echo "bad trigger run id; stop."; exit 0;; esac
+          # Count OTHER Claude reply runs that are queued or running. The run that just finished and triggered this
+          # workflow is excluded: it can still read as in_progress for a moment after its completion event.
+          count_busy() {
+            local b=0 n st
+            for st in queued in_progress; do
+              n=$(gh api "repos/$REPO/actions/workflows/claude-comms.yml/runs?status=$st&per_page=50" \
+                    --jq "[.workflow_runs[] | select(.id != $TRIGGER_RUN)] | length")
+              b=$((b + n))
+            done
+            echo "$b"
+          }
+          busy=$(count_busy)
+          if [ "$busy" -ne 0 ]; then sleep 20; busy=$(count_busy); fi   # one short recheck for status lag
+          [ "$busy" -eq 0 ] || { echo "Another Claude reply is still running; stop."; exit 0; }
 
           gh api --paginate "repos/$REPO/issues/$ISSUE/comments?per_page=100" | jq -s 'add // []' > comments.json
 
