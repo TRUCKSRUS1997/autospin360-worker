@@ -17,6 +17,18 @@ const FETCH_MS = 25000;        // give up on one frame after this long (then ret
 const COARSE = matchMedia('(pointer: coarse)').matches;
 const LOWMEM = (navigator.deviceMemory && navigator.deviceMemory <= 4) || false;
 const MAXDIM = (COARSE || LOWMEM) ? 2200 : 3600;   // longest edge kept in memory; bigger photos are scaled down once on decode
+/* Decoded-frame memory budget. A decoded frame costs about width x height x 4 bytes, so a long spin at a fixed size can
+   exhaust a phone (30 frames at 2200px is roughly 430 MB; 40 frames, 580 MB). The size cap now shrinks as the frame
+   count grows so the whole set stays inside a budget. Short spins keep full sharpness; long spins on phones get a
+   smaller (never below MINDIM) frame. Assumes ~4:3 frames: bytes per frame = 3 x longEdge^2. */
+const MEM_BUDGET = (COARSE || LOWMEM) ? 200e6 : 900e6;
+const MINDIM = 1280;
+/* Very long spins on phones show every other frame (60 becomes 30), so they fit the budget without going soft. */
+const THIN_ABOVE = 40;
+const thin = urls => ((COARSE || LOWMEM) && urls.length > THIN_ABOVE) ? urls.filter((_, i) => i % 2 === 0) : urls;
+/* Size of the one full-detail frame fetched on demand for the zoom magnifier (only when the spin copy was scaled down). */
+const HI_DIM = (COARSE || LOWMEM) ? 3200 : 5000;
+const maxDimFor = n => clamp(Math.floor(Math.sqrt(MEM_BUDGET / (3 * Math.max(1, n)))), MINDIM, MAXDIM);
 const SLOWNET = (() => { const c = navigator.connection; return !!(c && (c.saveData || /(^|-)2g$|3g/.test(c.effectiveType || ''))); })();
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -47,18 +59,19 @@ function fetchBlob(src, first) {
   if (BLOBS.size > 80) BLOBS.delete(BLOBS.keys().next().value);        // bounded: never holds more than ~80 frames of memory
   return p;
 }
-async function decodeFrame(src, first) {
+async function decodeFrame(src, first, cap) {
+  cap = cap || MAXDIM;
   try {
     const blob = await fetchBlob(src, first);
     if (typeof createImageBitmap === 'function') {
       try {
-        let bmp = await createImageBitmap(blob);
+        let bmp = await createImageBitmap(blob), capped = false;
         const long = Math.max(bmp.width, bmp.height);
-        if (long > MAXDIM) {       // keep memory in check on phones: 40 frames of 4000px would not fit
-          const k = MAXDIM / long;
-          try { const small = await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * k), resizeHeight: Math.round(bmp.height * k), resizeQuality: 'high' }); bmp.close(); bmp = small; } catch (e) { /* keep full size */ }
+        if (long > cap) {          // keep memory in check on phones: 40 frames of 4000px would not fit
+          const k = cap / long;
+          try { const small = await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * k), resizeHeight: Math.round(bmp.height * k), resizeQuality: 'high' }); bmp.close(); bmp = small; capped = true; } catch (e) { /* keep full size */ }
         }
-        return { img: bmp, bmp: true };
+        return { img: bmp, bmp: true, capped };
       } catch (e) { /* fall through */ }
     }
     const url = URL.createObjectURL(blob);
@@ -73,19 +86,20 @@ async function decodeFrame(src, first) {
     return { img: im, bmp: false };
   }
 }
-async function decodeRetry(src, first) { try { return await decodeFrame(src, first); } catch (e) { await sleep(600); return await decodeFrame(src, first); } }
+async function decodeRetry(src, first, cap) { try { return await decodeFrame(src, first, cap); } catch (e) { await sleep(600); return await decodeFrame(src, first, cap); } }
 
 /* Load a set: frame 0 first (so something paints at once), then the rest in a small pool.
    Spread order (0, N/2, N/4, ...) so a drag before the end still has a close neighbour. */
 async function decodeSet(urls, onEach, isDead) {
-  const N = urls.length, order = [], seen = new Set([0]);
+  const N = urls.length, order = [], seen = new Set([0]), cap = maxDimFor(N);
   order.push(0);
   let st = 1; while (st * 2 < N) st *= 2;
   for (; st >= 1; st = Math.floor(st / 2)) for (let i = 0; i < N; i += st) if (!seen.has(i)) { seen.add(i); order.push(i); }
   const take = async i => {
     let res = null;
-    try { res = await decodeRetry(urls[i], i === 0); } catch (e) { res = null; }
+    try { res = await decodeRetry(urls[i], i === 0, cap); } catch (e) { res = null; }
     if (isDead()) { if (res && res.bmp) res.img.close(); return; }
+    if (res) res.src = urls[i];
     onEach(i, res);
   };
   await take(order[0]);
@@ -323,7 +337,7 @@ function mount(root, vehicle) {
     if (on) {
       cancelMotion(); if (M !== 'drag') M = 'idle'; pos = Math.round(pos); tgt = pos; requestRender(); // freeze on a crisp whole frame
       const r = S.rect; if (r) moveLoupe({ x: r.x + r.w / 2, y: r.y + r.h / 2 }, false); hideHint('Drag to move the magnifier');
-    } else { S.loupe.on = false; el.loupe.hidden = true; el.target.hidden = true; }
+    } else { S.loupe.on = false; el.loupe.hidden = true; el.target.hidden = true; dropHi(); }
   }
   function moveLoupe(p, touch) { S.loupe = { on: true, x: p.x, y: p.y, touch }; placeLoupe(); drawLoupe(); }
   function placeLoupe() {
@@ -335,20 +349,36 @@ function mount(root, vehicle) {
     el.loupe.style.left = (cx - D / 2) + 'px'; el.loupe.style.top = (cy - D / 2) + 'px';
     el.target.hidden = !L.touch; el.target.style.left = L.x + 'px'; el.target.style.top = L.y + 'px';
   }
+  /* Sharp zoom: the spin keeps frames at a memory-friendly size; when the magnifier is on, fetch the ONE frame under it at full
+     detail (the download is usually already cached) and use it for the loupe. Only one such frame is ever held. */
+  let hi = null;
+  function dropHi() { if (hi) { if (hi.bmp && hi.img) { try { hi.img.close(); } catch (e) {} } hi = null; } }
+  function wantHi(fr) {
+    if (!fr || !fr.capped || !fr.src || (hi && hi.fr === fr)) return;
+    dropHi();
+    const mine = hi = { fr, img: null, bmp: false, w: 0, h: 0 };
+    decodeRetry(fr.src, false, HI_DIM).then(res => {
+      if (dead || hi !== mine) { if (res && res.bmp) { try { res.img.close(); } catch (e) {} } return; }   // moved on, or closed
+      const d = dimsOf(res.img); mine.img = res.img; mine.bmp = !!res.bmp; mine.w = d.w; mine.h = d.h;
+      if (S.zoomOn && S.shown === fr) drawLoupe();
+    }).catch(() => {});
+  }
   function drawLoupe() {
-    const L = S.loupe, r = S.rect, fr = S.shown; if (!r || !fr) return;
+    const L = S.loupe, r = S.rect, fr0 = S.shown; if (!r || !fr0) return;
+    wantHi(fr0);
+    const fr = (hi && hi.fr === fr0 && hi.img) ? hi : fr0, k = fr.w / fr0.w;
     const D = loupeD(), dpr = dprOf(), B = Math.round(D * dpr), z = S.zoom;
     if (el.lcv.width !== B) { el.lcv.width = B; el.lcv.height = B; }
     lctx.fillStyle = '#1c2126'; lctx.fillRect(0, 0, B, B);
     const sw = D / z * dpr;
     drawClipped(lctx, el.ext, L.x * dpr - sw / 2, L.y * dpr - sw / 2, sw, sw, 0, 0, B, B, el.ext.width, el.ext.height);
-    const ix = (L.x - r.x) / r.w * fr.w, iy = (L.y - r.y) / r.h * fr.h, rw = D / (z * r.s);
+    const ix = (L.x - r.x) / r.w * fr.w, iy = (L.y - r.y) / r.h * fr.h, rw = D / (z * r.s) * k;
     lctx.imageSmoothingQuality = 'high';
     drawClipped(lctx, fr.img, ix - rw / 2, iy - rw / 2, rw, rw, 0, 0, B, B, fr.w, fr.h);
   }
 
   /* ---------------- interior (frames pulled from a guided walk-through video) ---------------- */
-  const intShots = (vehicle.interiorShots || []).filter(Boolean);
+  const intShots = thin((vehicle.interiorShots || []).filter(Boolean));
   let intPromise = null;
   function ensureInterior(silent) {
     if (S.intFrames.length) return Promise.resolve(true);
@@ -358,7 +388,7 @@ function mount(root, vehicle) {
         const slots = new Array(intShots.length).fill(null); let done = 0;
         await decodeSet(intShots, (i, res) => {
           done++;
-          if (res) { if (res.bmp) owned.push(res.img); const d = dimsOf(res.img); slots[i] = { img: res.img, w: d.w, h: d.h }; }
+          if (res) { if (res.bmp) owned.push(res.img); const d = dimsOf(res.img); slots[i] = { img: res.img, w: d.w, h: d.h, src: res.src, capped: !!res.capped }; }
           if (S.loadingInt) loading(true, 'Loading interior…', done / intShots.length);
         }, () => dead);
         const frames = slots.filter(Boolean);
@@ -560,7 +590,7 @@ function mount(root, vehicle) {
   }
   const noExt = () => { S.frames = S.extFrames = []; S.ready = true; setSpinUI(false); loading(false); el.pbar.hidden = true; el.hint.classList.add('gone'); el.empty.hidden = false; };
 
-  const extUrls = (vehicle.exterior || []).filter(Boolean);
+  const extUrls = thin((vehicle.exterior || []).filter(Boolean));
   let loadRun = 0;
   async function start() {
     const run = ++loadRun;
@@ -579,7 +609,7 @@ function mount(root, vehicle) {
     el.pbar.classList.remove('done'); el.pbar.hidden = total < 2; el.pbarFill.style.width = '0%';
     const onEach = (i, res) => {
       done++;
-      if (res) { if (res.bmp) owned.push(res.img); const d = dimsOf(res.img); slots[i] = { img: res.img, w: d.w, h: d.h }; }
+      if (res) { if (res.bmp) owned.push(res.img); const d = dimsOf(res.img); slots[i] = { img: res.img, w: d.w, h: d.h, src: res.src, capped: !!res.capped }; }
       el.pbarFill.style.width = (done / total * 100) + '%';
       if (!carry && !firstPainted) loading(true, total > 1 ? `Loading photos ${done} of ${total}` : 'Loading photo\u2026', done / total);
       if (res && !firstPainted) { firstPainted = true; loading(false); whenFirstPaint(); requestRender(); }
@@ -625,11 +655,11 @@ function mount(root, vehicle) {
       window.removeEventListener('online', onlineH); document.removeEventListener('keydown', onKey); document.removeEventListener('fullscreenchange', onFsChange); document.removeEventListener('webkitfullscreenchange', onFsChange);
       if (pseudoFs) setPseudo(false); else if (fsEl() === root) { try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch (e) {} }
       ro.disconnect(); clearTimeout(msgT);
-      owned.forEach(b => { try { b.close(); } catch (e) {} });
+      dropHi(); owned.forEach(b => { try { b.close(); } catch (e) {} });
     }
   };
   return api;
 }
 
-global.VehicleViewer = { mount, fetchBlob };
+global.VehicleViewer = { mount, fetchBlob, maxDimFor, thin, decodeFrame };
 })(window);
